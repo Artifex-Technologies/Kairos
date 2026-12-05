@@ -27,7 +27,7 @@ workflow in this repository; the package (`kairos-git`) is built from Labyrinth 
 
 - **Privacy.** Never write a host name, network address, SSID, MAC address, serial or the owner's name into a commit or
   file; check the diff before pushing.
-- **Push as you go.** Push every commit as you make it; don't ask first. Stage by explicit path; `git pull --rebase`
+- **Land work through pull requests.** One per finished item, on a branch named after its ID, merged with a merge commit once CI is green (`gh pr merge --merge --delete-branch`); don't ask first. Small doc fixes may go straight to main. Stage by explicit path; `git pull --rebase`
   before pushing.
 - **Clean room.** Never read or copy lsfg-vk or Lossless Scaling code or shaders (lsfg-vk is CC BY-NC-ND). The method
   comes from public literature on motion-compensated interpolation and from open material such as AMD's FidelityFX SDK
