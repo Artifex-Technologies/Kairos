@@ -1,4 +1,5 @@
 # Kairos
+[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 
 Frame generation for Labyrinth OS, as a Vulkan layer: more frames on the screen than the game draws, for native Vulkan
 games and Proton games alike. Our own: it needs no other app, and it is meant to run the generation on a second graphics
@@ -17,8 +18,6 @@ cargo build --release
 scripts/dev-layers.sh        # both layers and manifests pointing at the builds, in target/layers
 VK_ADD_IMPLICIT_LAYER_PATH=$PWD/target/layers ENABLE_KAIROS=1 KAIROS_LOG=1 vkcube
 ```
-
-Licence: MPL-2.0 (`LICENSE`).
 
 ## Version
 
