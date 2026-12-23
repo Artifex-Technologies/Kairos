@@ -6,7 +6,8 @@ Kairos is our own frame generation for Labyrinth OS ("labyrinth-framegen" until 
 (ash 0.38) that draws frames in between a game's frames from estimated motion (compute shaders), plus a per-game launcher.
 Code: `src/loader.rs` (the loader's layer interface, vk_layer.h written out), `src/lib.rs` (the hooks: instances, devices,
 queues, swapchains, present, and the added frames), `src/gen.rs` (the generator), `shaders/` (luma, motion, smooth, interp),
-`bin/kairos` (the launcher). Design, milestones and measurements: [DESIGN.md](DESIGN.md).
+`src/standin.rs` (the tests' stand-in for the driver), `bin/kairos` (the launcher). Design, milestones and measurements:
+[DESIGN.md](DESIGN.md).
 
 ## 2. Build and test
 
