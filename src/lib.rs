@@ -7,7 +7,8 @@
 //! The frames in between are made from the previous game frame and this one along the estimated motion (gen.rs, shaders/).
 //! FIFO presentation shows one image per refresh, so the game is held to refresh / multiplier and the screen gets the full
 //! refresh. If the generator cannot be made (memory, formats), the added frames are copies of the game's frame. If the driver
-//! refuses anything else they need, that swapchain goes on without them, and the next one the game makes starts afresh.
+//! refuses anything else they need, that swapchain goes on without them, and the next one the game makes starts afresh. While
+//! the screen gives no images back (a hidden window), the game's frames go without added ones.
 //!
 //! Off unless asked for: the manifest loads it only with ENABLE_KAIROS=1. Settings (environment, for now):
 //! KAIROS_MULTIPLIER (2..4, default 2), KAIROS_LOG=1 (rates every two seconds, on stderr),
@@ -36,13 +37,17 @@ use ash::vk::Handle;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use loader::*;
 
 /// Frames in flight the layer keeps its own objects for.
 const SLOTS: usize = 4;
 const MAX_MULTIPLIER: u32 = 4;
+/// How long a present waits for the images to draw its added frames into, all of them together. This wait is what holds a fast game
+/// to the screen, one image per refresh, so it must not run out in ordinary play: four refreshes of a film's 24 a second are 167 ms.
+/// It is also shorter than the second or so that compositors let pass between two frames of a hidden window.
+const PATIENCE: Duration = Duration::from_millis(500);
 
 pub fn multiplier() -> u32 {
     static M: OnceLock<u32> = OnceLock::new();
@@ -128,8 +133,6 @@ struct Slot {
     cmd: vk::CommandBuffer,
     /// one per generated frame: signalled when the image is acquired
     acquired: Vec<vk::Semaphore>,
-    /// one per generated frame, and the last for the game's own frame: signalled when it may be shown
-    ready: Vec<vk::Semaphore>,
     /// the card has a submission that will signal the fence: only then may it be waited for
     used: bool,
     /// GPU timestamps (only with KAIROS_LOG=1): see TIMES
@@ -148,10 +151,15 @@ struct SwapchainData {
     /// made on the first present (the queue family is known then)
     pool: vk::CommandPool,
     slots: Vec<Slot>,
+    /// one per image, the game's own too: signalled when it may be shown. That the present waiting for it is over, only the image
+    /// coming back tells, so it goes by the image and not by the slot
+    ready: Vec<vk::Semaphore>,
     gen: Option<gen::Gen>,
     /// no more added frames, for good: a call has failed, and what that leaves behind (semaphores nobody waits for, images nobody
     /// shows) goes only with the swapchain; or the game has replaced this one, so it may not be asked for images any more
     given_up: bool,
+    /// while the screen gives no images back, as when nobody sees the window: how often each was shown since a wait for one ran out
+    stalled: Option<Vec<u32>>,
     next: usize,
     /// rate counting
     since: Instant,
@@ -430,8 +438,10 @@ unsafe extern "system" fn create_swapchain(
         layers: mine.image_array_layers.max(1),
         pool: vk::CommandPool::null(),
         slots: vec![],
+        ready: vec![],
         gen: None,
         given_up: false,
+        stalled: None,
         next: 0,
         since: Instant::now(),
         game_frames: 0,
@@ -446,12 +456,15 @@ unsafe extern "system" fn create_swapchain(
 unsafe fn free_swapchain_objects(d: &DeviceData, sc: &SwapchainData) {
     for slot in &sc.slots {
         d.dev.destroy_fence(slot.fence, None);
-        for s in slot.acquired.iter().chain(slot.ready.iter()) {
+        for s in &slot.acquired {
             d.dev.destroy_semaphore(*s, None);
         }
         if slot.queries != vk::QueryPool::null() {
             d.dev.destroy_query_pool(slot.queries, None);
         }
+    }
+    for s in &sc.ready {
+        d.dev.destroy_semaphore(*s, None);
     }
     if sc.pool != vk::CommandPool::null() {
         d.dev.destroy_command_pool(sc.pool, None);
@@ -465,17 +478,20 @@ unsafe extern "system" fn destroy_swapchain(device: vk::Device, swapchain: vk::S
     let k = key(device);
     let Some(d) = device_data(k) else { return };
     let sc = state().swapchains.remove(&(k, swapchain.as_raw()));
-    if let Some(sc) = sc {
-        let sc = locked(&sc);
+    let sc = sc.as_ref().map(|sc| locked(sc));
+    if let Some(sc) = &sc {
         let fences: Vec<vk::Fence> = sc.slots.iter().filter(|x| x.used).map(|x| x.fence).collect();
         if !fences.is_empty() {
             let wait = || d.dev.wait_for_fences(&fences, true, u64::MAX);
             // refused for lack of memory, it says nothing about the card: once more
             let _ = wait().or_else(|_| wait());
         }
-        free_swapchain_objects(&d, &sc);
     }
     (d.swap.destroy_swapchain_khr)(device, swapchain, alloc);
+    // and not before: until the swapchain is gone, a present may still wait for one of the semaphores
+    if let Some(sc) = &sc {
+        free_swapchain_objects(&d, sc);
+    }
 }
 
 /// The objects a swapchain's added frames need, made on its first present (on the presenting queue's family).
@@ -496,6 +512,10 @@ unsafe fn prepare(d: &DeviceData, sc: &mut SwapchainData, family: u32) -> Result
         &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
         None,
     )?;
+    let sem = || d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None);
+    for _ in &sc.images {
+        sc.ready.push(sem()?);
+    }
     let cmds = d.dev.allocate_command_buffers(
         &vk::CommandBufferAllocateInfo::default()
             .command_pool(sc.pool)
@@ -513,12 +533,9 @@ unsafe fn prepare(d: &DeviceData, sc: &mut SwapchainData, family: u32) -> Result
         // in its place before it is filled, so that what there is when something fails goes with the swapchain
         sc.slots.push(Slot { cmd, ..Default::default() });
         let slot = sc.slots.last_mut().unwrap();
-        let sem = || d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None);
         for _ in 1..d.multiplier {
             slot.acquired.push(sem()?);
-            slot.ready.push(sem()?);
         }
-        slot.ready.push(sem()?);
         slot.fence = d.dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
         if logging() {
             let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS);
@@ -589,21 +606,22 @@ unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::Prese
         n => std::slice::from_raw_parts(p.p_wait_semaphores, n as usize),
     };
     let family = locked(&d.families).get(&queue.as_raw()).copied().unwrap_or(0);
-    let slot_i = match add_frames(&d, &mut sc, queue, family, swapchain, index, waits) {
-        Ok(i) => i,
+    let added = match add_frames(&d, &mut sc, queue, family, swapchain, index, waits) {
+        Ok(slot) => slot,
         Err(e) => {
             sc.give_up(e);
             return present(queue, info);
         }
     };
-    let ready_real = [*sc.slots[slot_i].ready.last().unwrap()];
+    let ready = [sc.ready[index as usize]];
     // the game's own frame, last, after the added ones; its pNext (present ids, regions) is kept
-    let mine = (*p).wait_semaphores(&ready_real);
-    let r = present(queue, &mine);
+    let mine = (*p).wait_semaphores(&ready);
+    let r = present(queue, if added.is_some() { &mine } else { info });
     if failed(r) {
         sc.give_up(r);
         let no_memory = r == vk::Result::ERROR_OUT_OF_HOST_MEMORY || r == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-        if no_memory && signal_again(&d, &mut sc.slots[slot_i], queue, waits).is_err() {
+        let Some(slot_i) = added.filter(|_| no_memory) else { return r };
+        if signal_again(&d, &mut sc.slots[slot_i], queue, &ready, waits).is_err() {
             // the specification's answer for a present that cannot leave everything as it was
             if !p.p_results.is_null() {
                 *p.p_results = vk::Result::ERROR_DEVICE_LOST;
@@ -653,11 +671,16 @@ unsafe fn submit(d: &DeviceData, slot: &mut Slot, queue: vk::Queue, info: vk::Su
 /// For a present of the game's own frame that was refused for lack of memory. By the specification nothing is touched then, and the
 /// game may present the same frame again: the semaphores it waits for, used up with the added frames, are signalled once more.
 /// That is waited for, as a game that drops the frame instead may destroy its semaphores at once.
-unsafe fn signal_again(d: &DeviceData, slot: &mut Slot, queue: vk::Queue, waits: &[vk::Semaphore]) -> Result<(), vk::Result> {
+unsafe fn signal_again(
+    d: &DeviceData,
+    slot: &mut Slot,
+    queue: vk::Queue,
+    ready: &[vk::Semaphore; 1],
+    waits: &[vk::Semaphore],
+) -> Result<(), vk::Result> {
     finish(d, slot)?;
-    let ready_real = [*slot.ready.last().unwrap()];
     let info = vk::SubmitInfo::default()
-        .wait_semaphores(&ready_real)
+        .wait_semaphores(ready)
         .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
         .signal_semaphores(waits);
     submit(d, slot, queue, info)?;
@@ -665,8 +688,9 @@ unsafe fn signal_again(d: &DeviceData, slot: &mut Slot, queue: vk::Queue, waits:
 }
 
 /// Acquires more images of the swapchain, one per frame to add, draws the frames in between into them (or copies the game's
-/// frame) and presents them. Gives the slot used: its last `ready` semaphore is what the game's own frame waits for now, as the
-/// game's semaphores are used up. After an error nothing was submitted, and the game's frame can go through as it is.
+/// frame) and presents them. Gives the slot used: the `ready` semaphore of the game's image is what its own frame waits for now, as
+/// the game's semaphores are used up. No slot when there is no image to be had, as while nobody sees the window. Then, and after an
+/// error, nothing was submitted, and the game's frame can go through as it is.
 unsafe fn add_frames(
     d: &DeviceData,
     sc: &mut SwapchainData,
@@ -675,7 +699,7 @@ unsafe fn add_frames(
     swapchain: vk::SwapchainKHR,
     index: u32,
     waits: &[vk::Semaphore],
-) -> Result<usize, vk::Result> {
+) -> Result<Option<usize>, vk::Result> {
     prepare(d, sc, family)?;
     let slot_i = sc.next;
     sc.next = (sc.next + 1) % SLOTS;
@@ -690,14 +714,42 @@ unsafe fn add_frames(
             sc.gpu_frames += 1;
         }
     }
+    // Asking alone does not find out that images come again: a game faster than the screen takes each as it comes. But one shown twice
+    // has come back in between, and when that many have, there are some besides the one on the screen and the game's own.
+    if sc.stalled.as_ref().is_some_and(|shown| shown.iter().filter(|n| **n > 1).count() > d.multiplier as usize) {
+        sc.stalled = None;
+    }
+    let give_up = Instant::now() + if sc.stalled.is_some() { Duration::ZERO } else { PATIENCE };
     let mut targets = vec![];
     for &acquired in &slot.acquired {
         let mut j = 0u32;
-        let r = (d.swap.acquire_next_image_khr)(d.handle, swapchain, u64::MAX, acquired, vk::Fence::null(), &mut j);
+        let limit = give_up.saturating_duration_since(Instant::now()).as_nanos() as u64;
+        let r = (d.swap.acquire_next_image_khr)(d.handle, swapchain, limit, acquired, vk::Fence::null(), &mut j);
+        if r == vk::Result::TIMEOUT || r == vk::Result::NOT_READY {
+            break;
+        }
         if failed(r) {
             return Err(r);
         }
         targets.push(j);
+    }
+    if targets.len() == slot.acquired.len() {
+        sc.stalled = None;
+    } else {
+        if sc.stalled.is_none() {
+            log!("no image from the screen in {} ms: fewer added frames, or none, until they come again", PATIENCE.as_millis());
+        }
+        let shown = sc.stalled.get_or_insert_with(|| vec![0; sc.images.len()]);
+        for &i in targets.iter().chain([&index]) {
+            shown[i as usize] += 1;
+        }
+    }
+    if targets.is_empty() {
+        // not copied, so nothing can be drawn between this frame and the next
+        if let Some(g) = &mut sc.gen {
+            g.have_prev = false;
+        }
+        return Ok(None);
     }
     let game_image = sc.images[index as usize];
     let cmd = slot.cmd;
@@ -774,7 +826,7 @@ unsafe fn add_frames(
             for (k, &j) in targets.iter().enumerate() {
                 // the first game frame has nothing before it: its added frames are copies
                 let (src, src_layout) = if g.have_prev {
-                    g.record_frame(&d.dev, cmd, (k + 1) as f32 / d.multiplier as f32, k == 0);
+                    g.record_frame(&d.dev, cmd, (k + 1) as f32 / (targets.len() + 1) as f32, k == 0);
                     (g.out.image, vk::ImageLayout::GENERAL)
                 } else {
                     (game_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
@@ -931,11 +983,11 @@ unsafe fn add_frames(
         }
     }
     d.dev.end_command_buffer(cmd)?;
-    let wait_sems = [waits, &slot.acquired].concat();
+    let wait_sems = [waits, &slot.acquired[..targets.len()]].concat();
     let mut wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
     wait_stages.resize(wait_sems.len(), vk::PipelineStageFlags::TRANSFER);
     let cmds = [cmd];
-    let signals = slot.ready.clone();
+    let signals: Vec<_> = targets.iter().chain([&index]).map(|&i| sc.ready[i as usize]).collect();
     let info = vk::SubmitInfo::default()
         .wait_semaphores(&wait_sems)
         .wait_dst_stage_mask(&wait_stages)
@@ -947,7 +999,7 @@ unsafe fn add_frames(
         }
         // the device is lost, and the game's semaphores count as used up
         sc.give_up(e);
-        return Ok(slot_i);
+        return Ok(Some(slot_i));
     }
     // the added frames, in order, before the game's own (FIFO shows one per refresh)
     for (&j, &ready) in targets.iter().zip(&signals) {
@@ -962,7 +1014,7 @@ unsafe fn add_frames(
         }
         sc.shown_frames += 1;
     }
-    Ok(slot_i)
+    Ok(Some(slot_i))
 }
 
 #[cfg(test)]
