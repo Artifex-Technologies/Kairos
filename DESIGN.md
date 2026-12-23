@@ -24,6 +24,10 @@ native Vulkan games and every Proton game (DXVK and VKD3D-Proton draw through Vu
 2. **Present:** for each game frame, the layer acquires `multiplier - 1` more images, draws the frames in between into
    them, presents them, then presents the game's frame. The game is held to refresh / multiplier; the screen gets the full
    refresh. One game frame of latency is inherent: the frames in between need the next game frame.
+   When the driver refuses a call this needs (the window has a new size, its surface is gone, no memory is left), that
+   swapchain gets no more added frames: the game's own go straight to the driver, and the next swapchain the game makes, as
+   it does after a resize, starts afresh. What the failed call left behind (images nobody shows, signalled semaphores) goes
+   with the swapchain.
 3. **Frames in between** (milestone 3): the game frame is blitted into the layer's own half-float images (sRGB becomes
    linear); four compute passes (shaders/): `luma` (brightness at a quarter size), `motion` (a vector per 16x16 block: an
    exhaustive +-48 px search at quarter size, then +-3 px at full size, with a small preference for less movement; one
@@ -33,6 +37,9 @@ native Vulkan games and every Proton game (DXVK and VKD3D-Proton draw through Vu
    swapchain image.
 4. **Second card** (milestone 5): the game draws on card A; the layer copies each frame to card B (external memory, or host
    memory as the fallback) and generates and presents there, with the monitor on card B.
+
+**Locks:** each swapchain has its own, held while one of its frames is presented. The one for all the layer knows is held only
+to look something up, never through a call to the driver, so a thread that waits there for a hidden window holds up no other.
 
 Settings: Settings > Games switches it per game (since milestone 6, through the launcher below). For testing, the environment:
 `KAIROS_MULTIPLIER` (2 to 4), `KAIROS_LOG=1`
@@ -73,15 +80,30 @@ It reaches Proton games through Steam's container (pressure-vessel) as it is.
 - **Second card** (milestone 5) is not built: the layer generates and presents on the card the game draws on.
 - **Measured at 1080p and 3440x1440 only**; 1440p and 4K timings and the added latency (one game frame is inherent) are not
   measured.
+- **A hidden window can hold the thread that presents** for as long as it stays hidden: the layer waits for its extra images
+  without a time limit, also in a game that would not wait by itself. The game's other threads go on, except those that want to
+  use the same queue.
+- **One error ends the added frames of a swapchain**, a moment without memory too: a game that never makes another swapchain (at
+  a new size or resolution it does) goes on without them until it is started again. With `KAIROS_LOG=1` a line says so.
 - **One chip's job only:** Kairos does frame generation; giving a second graphics chip other roles (compute for Sarina or
   Heimdall) is not built.
 
 ## Testing
 
-- `cargo test` (no GPU).
+- `cargo test` (no GPU). `src/standin.rs` is a stand-in for the driver that notes what the Vulkan specification forbids. A
+  small game runs on it at 2x, 3x and 4x while each call of the layer that can fail is refused in turn (out of date, surface
+  lost, device lost, no memory); it must go on, with added frames again in its next swapchain. A second one lets go of a frame
+  that was refused for lack of memory instead of presenting it again.
 - `scripts/dev-layers.sh` builds the 64-bit and 32-bit layers and writes both manifests to `target/layers`; then, in the
   nested test desktop (Yggdrasil `scripts/screenshot-desktop.sh`):
   `VK_ADD_IMPLICIT_LAYER_PATH=$PWD/target/layers ENABLE_KAIROS=1 KAIROS_LOG=1 vkcube`.
   The installed manifests (`data/*.json`) point at /usr/lib and /usr/lib32.
-- With `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (vulkan-validation-layers): zero messages expected.
+- With `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (vulkan-validation-layers): zero messages expected, also with its
+  synchronisation checks (`khronos_validation.validate_sync = true` in a `vk_layer_settings.txt`), but for one: on a surface
+  without a window it says from about the eighth frame on that a semaphore a present waits for is signalled again
+  (`VUID-vkQueueSubmit-pSignalSemaphores-00067`).
+- On the processor alone: Mesa's software driver (package `vulkan-swrast`, `VK_DRIVER_FILES` pointing at its `lvp_icd` file),
+  `cage` with `WLR_BACKENDS=headless WLR_RENDERER=pixman`, in it `Xwayland :7 -ac -shm -extension GLX -geometry 1280x720`, and
+  on that `vkcube --wsi xcb`. When `xdotool windowsize` keeps changing its window, this driver answers "out of date" again and
+  again; until 2026-12-22 the layer froze the program there.
 - Shaders are compiled for Vulkan 1.0 (SPIR-V 1.0), so games that ask for 1.0 (vkcube does) accept them.
