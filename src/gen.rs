@@ -13,18 +13,21 @@ const LUMA_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
 const FLOW_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 pub const BLOCK: u32 = 16;
 
+#[derive(Default)]
 pub struct Img {
     pub image: vk::Image,
     memory: vk::DeviceMemory,
     pub view: vk::ImageView,
 }
 
+#[derive(Default)]
 struct Pass {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
 }
 
+#[derive(Default)]
 pub struct Gen {
     pub frames: [Img; 2],
     luma: [Img; 2],
@@ -61,13 +64,15 @@ fn memory_type(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::
     (0..props.memory_type_count).find(|&i| bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(want))
 }
 
+/// Makes an image in its place in the generator, part by part (see [`Gen::new`]).
 unsafe fn image(
     dev: &ash::Device,
     props: &vk::PhysicalDeviceMemoryProperties,
+    i: &mut Img,
     e: vk::Extent2D,
     format: vk::Format,
     usage: vk::ImageUsageFlags,
-) -> Result<Img, vk::Result> {
+) -> Result<(), vk::Result> {
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
@@ -79,23 +84,21 @@ unsafe fn image(
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
-    let image = dev.create_image(&info, None)?;
-    let req = dev.get_image_memory_requirements(image);
-    let Some(ty) = memory_type(props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
-        dev.destroy_image(image, None);
-        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-    };
-    let memory = dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
-    dev.bind_image_memory(image, memory, 0)?;
-    let view = dev.create_image_view(
+    i.image = dev.create_image(&info, None)?;
+    let req = dev.get_image_memory_requirements(i.image);
+    let ty =
+        memory_type(props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+    i.memory = dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
+    dev.bind_image_memory(i.image, i.memory, 0)?;
+    i.view = dev.create_image_view(
         &vk::ImageViewCreateInfo::default()
-            .image(image)
+            .image(i.image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
             .subresource_range(crate::color_range(1)),
         None,
     )?;
-    Ok(Img { image, memory, view })
+    Ok(())
 }
 
 unsafe fn destroy_image(dev: &ash::Device, i: &Img) {
@@ -104,8 +107,9 @@ unsafe fn destroy_image(dev: &ash::Device, i: &Img) {
     dev.free_memory(i.memory, None);
 }
 
-/// A compute pass: its shader, `sampled` combined image samplers then `storage` storage images, and an optional push constant.
-unsafe fn pass(dev: &ash::Device, spv: &[u8], sampled: u32, storage: u32, push: u32) -> Result<Pass, vk::Result> {
+/// Makes a compute pass in its place: its shader, `sampled` combined image samplers then `storage` storage images, and an optional
+/// push constant.
+unsafe fn pass(dev: &ash::Device, p: &mut Pass, spv: &[u8], sampled: u32, storage: u32, push: u32) -> Result<(), vk::Result> {
     let mut bindings = vec![];
     for b in 0..sampled + storage {
         let ty = if b < sampled { vk::DescriptorType::COMBINED_IMAGE_SAMPLER } else { vk::DescriptorType::STORAGE_IMAGE };
@@ -117,25 +121,25 @@ unsafe fn pass(dev: &ash::Device, spv: &[u8], sampled: u32, storage: u32, push: 
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         );
     }
-    let set_layout = dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
+    p.set_layout = dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
     let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: push }];
-    let sl = [set_layout];
+    let sl = [p.set_layout];
     let mut li = vk::PipelineLayoutCreateInfo::default().set_layouts(&sl);
     if push > 0 {
         li = li.push_constant_ranges(&ranges);
     }
-    let layout = dev.create_pipeline_layout(&li, None)?;
+    p.layout = dev.create_pipeline_layout(&li, None)?;
     let code = ash::util::read_spv(&mut Cursor::new(spv)).map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
     let module = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
     let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
     let made = dev.create_compute_pipelines(
         vk::PipelineCache::null(),
-        &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
+        &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(p.layout)],
         None,
     );
     dev.destroy_shader_module(module, None);
-    let pipeline = made.map_err(|(_, e)| e)?[0];
-    Ok(Pass { set_layout, layout, pipeline })
+    p.pipeline = made.map_err(|(_, e)| e)?[0];
+    Ok(())
 }
 
 fn w(set: vk::DescriptorSet, b: u32, storage: bool, info: &[vk::DescriptorImageInfo; 1]) -> vk::WriteDescriptorSet<'_> {
@@ -152,16 +156,34 @@ static INTERP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/interp.spv"));
 static SMOOTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/smooth.spv"));
 
 impl Gen {
+    /// A generator, or nothing at all: when a step fails, what the ones before it made is let go of.
     pub unsafe fn new(dev: &ash::Device, props: &vk::PhysicalDeviceMemoryProperties, extent: vk::Extent2D) -> Result<Gen, vk::Result> {
-        let frame_usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
-        let frames = [image(dev, props, extent, FRAME_FORMAT, frame_usage)?, image(dev, props, extent, FRAME_FORMAT, frame_usage)?];
-        let q = quarter(extent);
+        let mut g = Gen { extent, ..Default::default() };
+        match g.fill(dev, props) {
+            Ok(()) => Ok(g),
+            Err(e) => {
+                // whatever was not made yet is null, and destroying that is allowed and does nothing
+                g.destroy(dev);
+                Err(e)
+            }
+        }
+    }
+
+    /// Each object goes into its place as soon as it is there, for [`Gen::new`] to find it.
+    unsafe fn fill(&mut self, dev: &ash::Device, props: &vk::PhysicalDeviceMemoryProperties) -> Result<(), vk::Result> {
+        let extent = self.extent;
+        for i in &mut self.frames {
+            image(dev, props, i, extent, FRAME_FORMAT, vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)?;
+        }
         let su = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-        let luma = [image(dev, props, q, LUMA_FORMAT, su)?, image(dev, props, q, LUMA_FORMAT, su)?];
-        let flow = image(dev, props, flow_size(extent), FLOW_FORMAT, su)?;
-        let flow2 = image(dev, props, flow_size(extent), FLOW_FORMAT, su)?;
-        let out = image(dev, props, extent, FRAME_FORMAT, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC)?;
-        let sampler = dev.create_sampler(
+        for i in &mut self.luma {
+            image(dev, props, i, quarter(extent), LUMA_FORMAT, su)?;
+        }
+        for i in [&mut self.flow, &mut self.flow2] {
+            image(dev, props, i, flow_size(extent), FLOW_FORMAT, su)?;
+        }
+        image(dev, props, &mut self.out, extent, FRAME_FORMAT, vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC)?;
+        self.sampler = dev.create_sampler(
             &vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::LINEAR)
                 .min_filter(vk::Filter::LINEAR)
@@ -170,20 +192,24 @@ impl Gen {
                 .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
             None,
         )?;
-        let passes = [pass(dev, LUMA, 1, 1, 0)?, pass(dev, MOTION, 4, 1, 0)?, pass(dev, INTERP, 3, 1, 8)?, pass(dev, SMOOTH, 1, 1, 0)?];
+        let shaders = [(LUMA, 1, 1, 0), (MOTION, 4, 1, 0), (INTERP, 3, 1, 8), (SMOOTH, 1, 1, 0)];
+        for (p, (spv, sampled, storage, push)) in self.passes.iter_mut().zip(shaders) {
+            pass(dev, p, spv, sampled, storage, push)?;
+        }
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 * (1 + 4 + 3 + 1) },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 2 * 4 },
         ];
-        let pool = dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(8).pool_sizes(&sizes), None)?;
+        self.pool = dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(8).pool_sizes(&sizes), None)?;
+        let Gen { frames, luma, flow, flow2, out, sampler, pool, passes, sets, .. } = self;
         let layouts = [passes[0].set_layout, passes[1].set_layout, passes[2].set_layout, passes[3].set_layout];
-        let mut sets = [[vk::DescriptorSet::null(); 4]; 2];
         for (k, s) in sets.iter_mut().enumerate() {
             let made =
-                dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))?;
+                dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(*pool).set_layouts(&layouts))?;
             s.copy_from_slice(&made);
             let (cur, prev) = (k, 1 - k);
-            let sampled = |v: vk::ImageView| [vk::DescriptorImageInfo { sampler, image_view: v, image_layout: vk::ImageLayout::GENERAL }];
+            let sampled =
+                |v: vk::ImageView| [vk::DescriptorImageInfo { sampler: *sampler, image_view: v, image_layout: vk::ImageLayout::GENERAL }];
             let storage = |v: vk::ImageView| {
                 [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: v, image_layout: vk::ImageLayout::GENERAL }]
             };
@@ -220,7 +246,7 @@ impl Gen {
             ];
             dev.update_descriptor_sets(&writes, &[]);
         }
-        Ok(Gen { frames, luma, flow, flow2, out, sampler, pool, passes, sets, extent, cur: 0, have_prev: false })
+        Ok(())
     }
 
     pub unsafe fn destroy(&self, dev: &ash::Device) {
@@ -262,9 +288,10 @@ impl Gen {
             vk::AccessFlags::empty(),
             vk::AccessFlags::SHADER_WRITE,
         )];
+        // from the compute stage: the frame before may still be read there
         dev.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::DependencyFlags::empty(),
             &[],

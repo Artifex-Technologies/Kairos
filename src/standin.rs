@@ -36,6 +36,14 @@ struct Now {
     cmds: HashMap<u64, Cmd>,
     chains: HashMap<u64, Chain>,
     layouts: HashMap<u64, vk::ImageLayout>,
+    /// the limits of the layer's waits for an image, and of those that brought none
+    limits: Vec<u64>,
+    ran_out: Vec<u64>,
+    /// the moments the layer has drawn frames for, and whether it has copied the game's frame for the next ones
+    moments: Vec<f32>,
+    kept: bool,
+    /// the swapchains' images it has drawn into, in this order
+    filled: Vec<u64>,
     /// submitted, and not yet known to be done
     work: Vec<Work>,
     /// the call to hold up, for one thread, and whether it stands in it
@@ -63,24 +71,50 @@ struct Cmd {
 #[derive(Default)]
 struct Chain {
     images: Vec<u64>,
-    /// to be had, the longest unused first
-    free: VecDeque<u32>,
+    /// to be had, in no order that anybody could count on
+    free: Vec<u32>,
     /// acquired by the game or the layer, each with the semaphore that says when the screen is done with it
     taken: BTreeMap<u32, u64>,
+    /// the semaphores the last present of each image waits for; nothing but the image coming back says that it has
+    waiting: HashMap<u32, Vec<u64>>,
+    pace: Pace,
+    /// presented, and not on the screen yet
+    queued: VecDeque<u32>,
     /// kept by the presentation engine until the next one is shown
     screen: Option<u32>,
-    /// all that was shown, in order
+    /// all that was presented, in order
     shown: Vec<u32>,
     /// another swapchain was made in its place
     replaced: bool,
     state: vk::Result,
 }
 
+/// When a presented image comes onto the screen, which gives back the one before it.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Pace {
+    /// at once: the game is slower than the screen
+    #[default]
+    AtOnce,
+    /// as soon as somebody waits, and no earlier: the game is faster than the screen
+    PerWait,
+    /// never: nobody sees the window
+    Hidden,
+}
+
 /// How the tests answer a call: with the errors in question that the specification lists for it.
 fn answers(call: &str) -> &'static [vk::Result] {
     type R = vk::Result;
     match call {
-        "vkAcquireNextImageKHR" | "vkQueuePresentKHR" => &[
+        "vkAcquireNextImageKHR" => &[
+            R::TIMEOUT,
+            R::SUBOPTIMAL_KHR,
+            R::ERROR_OUT_OF_DATE_KHR,
+            R::ERROR_SURFACE_LOST_KHR,
+            R::ERROR_DEVICE_LOST,
+            R::ERROR_OUT_OF_HOST_MEMORY,
+            R::ERROR_OUT_OF_DEVICE_MEMORY,
+        ],
+        "vkQueuePresentKHR" => &[
             R::SUBOPTIMAL_KHR,
             R::ERROR_OUT_OF_DATE_KHR,
             R::ERROR_SURFACE_LOST_KHR,
@@ -203,6 +237,9 @@ impl Now {
         match self.alive.remove(&h) {
             None => self.wrong.push("destroys something that is not there".into()),
             Some(made) if used => self.wrong.push(format!("destroys what {made} made while the card still uses it")),
+            Some(_) if self.chains.values().any(|c| c.waits_for(h)) => {
+                self.wrong.push("destroys a semaphore that a present may still wait for".into());
+            }
             _ => {}
         }
         self.signalled.remove(&h);
@@ -233,6 +270,16 @@ impl Now {
 }
 
 impl Chain {
+    fn waits_for(&self, semaphore: u64) -> bool {
+        self.waiting.values().flatten().any(|s| *s == semaphore)
+    }
+
+    fn refresh(&mut self) {
+        if let Some(i) = self.queued.pop_front() {
+            self.free.extend(self.screen.replace(i));
+        }
+    }
+
     /// The answer for this swapchain: out of date, without its surface or no longer quite fitting is for good.
     fn answer(&mut self, r: vk::Result) -> vk::Result {
         if [vk::Result::SUBOPTIMAL_KHR, vk::Result::ERROR_OUT_OF_DATE_KHR, vk::Result::ERROR_SURFACE_LOST_KHR].contains(&r) {
@@ -328,12 +375,41 @@ nothing_to_check! {
     update_descriptor_sets(vk::Device, u32, *const vk::WriteDescriptorSet<'_>, u32, *const vk::CopyDescriptorSet<'_>)
     bind_pipeline(vk::CommandBuffer, vk::PipelineBindPoint, vk::Pipeline)
     bind_sets(vk::CommandBuffer, vk::PipelineBindPoint, vk::PipelineLayout, u32, u32, *const vk::DescriptorSet, u32, *const u32)
-    push_constants(vk::CommandBuffer, vk::PipelineLayout, vk::ShaderStageFlags, u32, u32, *const c_void)
     dispatch(vk::CommandBuffer, u32, u32, u32)
     reset_queries(vk::CommandBuffer, vk::QueryPool, u32, u32)
     write_timestamp(vk::CommandBuffer, vk::PipelineStageFlags, vk::QueryPool, u32)
-    blit(vk::CommandBuffer, vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, u32, *const vk::ImageBlit, vk::Filter)
     copy(vk::CommandBuffer, vk::Image, vk::ImageLayout, vk::Image, vk::ImageLayout, u32, *const vk::ImageCopy)
+}
+
+/// The moment a frame in between is drawn for comes first.
+unsafe extern "system" fn push_constants(
+    cmd: vk::CommandBuffer,
+    _: vk::PipelineLayout,
+    _: vk::ShaderStageFlags,
+    _: u32,
+    _: u32,
+    values: *const c_void,
+) {
+    of(cmd).now().moments.push(*values.cast());
+}
+
+unsafe extern "system" fn blit(
+    cmd: vk::CommandBuffer,
+    _: vk::Image,
+    _: vk::ImageLayout,
+    to: vk::Image,
+    _: vk::ImageLayout,
+    _: u32,
+    _: *const vk::ImageBlit,
+    _: vk::Filter,
+) {
+    let mut now = of(cmd).now();
+    // into an image of a swapchain, or into one of its own
+    if now.chains.values().any(|c| c.images.contains(&to.as_raw())) {
+        now.filled.push(to.as_raw());
+    } else {
+        now.kept = true;
+    }
 }
 
 /// Every image the layer uses goes through a barrier first, so this is where a command buffer's images are seen.
@@ -494,6 +570,9 @@ unsafe extern "system" fn queue_submit(queue: vk::Queue, n: u32, submits: *const
             if !signalled.insert(s.as_raw()) {
                 wrong.push("signals a semaphore that is signalled already".into());
             }
+            if chains.values().any(|c| c.waits_for(s.as_raw())) {
+                wrong.push("signals a semaphore that a present may still wait for".into());
+            }
             uses.push(s.as_raw());
         }
     }
@@ -554,14 +633,17 @@ unsafe extern "system" fn swapchain_images(
 unsafe extern "system" fn acquire_next_image(
     device: vk::Device,
     swapchain: vk::SwapchainKHR,
-    _: u64,
+    limit: u64,
     semaphore: vk::Semaphore,
     _: vk::Fence,
     out: *mut u32,
 ) -> vk::Result {
     let mut now = of(device).enter("vkAcquireNextImageKHR");
     let r = now.answer("vkAcquireNextImageKHR");
-    let Now { signalled, chains, work, wrong, .. } = &mut *now;
+    if now.layer {
+        now.limits.push(limit);
+    }
+    let Now { signalled, chains, work, wrong, ran_out, .. } = &mut *now;
     let semaphore = semaphore.as_raw();
     if signalled.contains(&semaphore) || work.iter().any(|w| w.uses.contains(&semaphore)) {
         wrong.push("asks for an image with a semaphore that is signalled already, or still in use".into());
@@ -571,12 +653,21 @@ unsafe extern "system" fn acquire_next_image(
         wrong.push("asks a swapchain for an image that has been replaced".into());
     }
     let r = c.answer(r);
-    if went_well(r) {
-        let Some(i) = c.free.pop_front() else {
+    while went_well(r) && c.free.is_empty() && c.pace != Pace::Hidden && limit > 0 && !c.queued.is_empty() {
+        c.refresh();
+    }
+    if r == vk::Result::TIMEOUT || (went_well(r) && c.free.is_empty()) {
+        if limit == u64::MAX {
             wrong.push("waits without a limit for an image, and none can come back".into());
-            return vk::Result::NOT_READY;
-        };
+        }
+        ran_out.push(limit);
+        return if limit == 0 { vk::Result::NOT_READY } else { vk::Result::TIMEOUT };
+    }
+    if went_well(r) {
+        // a different one of them each time, so that some stay unused for long
+        let i = c.free.swap_remove(c.shown.len() * 7 % c.free.len());
         c.taken.insert(i, semaphore);
+        c.waiting.remove(&i);
         signalled.insert(semaphore);
         *out = i;
     }
@@ -602,15 +693,19 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     if c.taken.remove(&i).is_none() {
         wrong.push("presents an image that was not acquired".into());
     }
+    c.waiting.insert(i, list(p.p_wait_semaphores, p.wait_semaphore_count).iter().map(|s| s.as_raw()).collect());
     if layouts.get(&c.images[i as usize]) != Some(&vk::ImageLayout::PRESENT_SRC_KHR) {
         wrong.push("presents an image that nothing was drawn into".into());
     }
     let r = c.answer(r);
     if went_well(r) {
         c.shown.push(i);
-        c.free.extend(c.screen.replace(i));
+        c.queued.push_back(i);
+        if c.pace == Pace::AtOnce {
+            c.refresh();
+        }
     } else {
-        c.free.push_back(i);
+        c.free.push(i);
     }
     r
 }
@@ -711,6 +806,11 @@ struct Game {
     /// its semaphores and fences, let go of at the end
     mine: Vec<u64>,
     frame: u32,
+    /// how many frames the layer has added to the last one, for which moments it drew them (none are copies of the game's frame),
+    /// and whether it has copied that one for the next
+    added: u32,
+    moments: Vec<f32>,
+    kept: bool,
     /// a frame of this swapchain, or of any, went without its added ones
     stopped: bool,
     ever_stopped: bool,
@@ -726,8 +826,9 @@ impl Game {
     unsafe fn on(driver: Arc<Driver>, queue: u32, layers: u32) -> Game {
         let mut q = vk::Queue::null();
         get_device_queue(driver.device(), 0, queue, &mut q);
-        let (swapchain, drawn, mine, faults) = Default::default();
-        Game { driver, queue: q, swapchain, layers, drops: false, drawn, mine, frame: 0, stopped: false, ever_stopped: false, faults }
+        let (swapchain, drawn, mine, moments, faults) = Default::default();
+        let (drops, kept, stopped, ever_stopped) = Default::default();
+        Game { driver, queue: q, swapchain, layers, drops, drawn, mine, frame: 0, added: 0, moments, kept, stopped, ever_stopped, faults }
     }
 
     /// Calls the layer; what the driver finds wrong meanwhile is kept with what the game was doing.
@@ -759,7 +860,7 @@ impl Game {
         }
         let old = std::mem::take(&mut self.swapchain);
         self.layer("destroying the swapchain", |device| destroy_swapchain(device, old, std::ptr::null()));
-        self.stopped = false;
+        (self.stopped, self.kept) = (false, false);
     }
 
     /// Goes on with a new swapchain. Says how that went.
@@ -810,7 +911,11 @@ impl Game {
         if !ready.is_empty() {
             info = info.wait_semaphores(ready);
         }
-        let before = self.driver.now().chains[&chains[0].as_raw()].shown.len();
+        let (before, ran_out) = {
+            let mut now = self.driver.now();
+            (now.moments, now.kept, now.filled, now.limits) = (vec![], false, vec![], vec![]);
+            (now.chains[&chains[0].as_raw()].shown.len(), now.ran_out.len())
+        };
         let doing = format!("presenting frame {}", self.frame);
         let r = self.layer(&doing, |_| queue_present(queue, &info));
         let answered = !no_memory(r) && r != vk::Result::ERROR_DEVICE_LOST;
@@ -824,14 +929,72 @@ impl Game {
         if self.stopped && !shown.is_empty() {
             self.faults.push(format!("{doing}: frames are added again after something went wrong"));
         }
-        self.stopped |= shown.len() + 1 < self.driver.multiplier as usize;
-        self.ever_stopped |= self.stopped;
+        let mut now = self.driver.now();
+        self.added = shown.len() as u32;
+        self.moments = std::mem::take(&mut now.moments);
+        // one time for all of them, so there is less of it for each
+        if now.limits.windows(2).any(|w| w[1] > 0 && w[1] >= w[0]) {
+            self.faults.push(format!("{doing}: waits as long for every image: {:?} ns", now.limits));
+        }
+        let images = &now.chains[&chains[0].as_raw()].images;
+        let in_order = shown.iter().zip(&now.filled).all(|(i, filled)| images[*i as usize] == *filled);
+        if !self.moments.is_empty() && !in_order {
+            self.faults.push(format!("{doing}: the frames in between are not shown in the order they were drawn for"));
+        }
+        let kept = std::mem::replace(&mut self.kept, now.kept);
+        if !self.moments.is_empty() && !kept {
+            self.faults.push(format!("{doing}: frames in between, and the frame before was not copied"));
+        }
+        // when none came for a while the next frame gets its added ones again
+        if now.ran_out.len() == ran_out {
+            self.stopped |= shown.len() + 1 < self.driver.multiplier as usize;
+            self.ever_stopped |= self.stopped;
+        }
+        let even: Vec<f32> = (1..=self.added).map(|k| k as f32 / (self.added + 1) as f32).collect();
+        // more drawn than shown: a call was refused in between
+        if (1..=shown.len()).contains(&self.moments.len()) && self.moments != even {
+            self.faults.push(format!("{doing}: {} frames in between are drawn for {:?}", self.added, self.moments));
+        }
         r
     }
 
-    /// One frame, and what a game does about the answer. Says whether its device is still there.
+    fn pace(&mut self, pace: Pace) {
+        if let Some(c) = self.driver.now().chains.get_mut(&self.swapchain.as_raw()) {
+            c.pace = pace;
+            while pace == Pace::AtOnce && !c.queued.is_empty() {
+                c.refresh();
+            }
+        }
+    }
+
+    /// Draws up to four frames, as far as there are images, and shows them while nobody sees the window; there are images left for
+    /// fewer added ones than usual, and none comes back. Then the window is seen again, and the game is faster than the screen. Says
+    /// what [`Game::play`] says.
+    unsafe fn hide(&mut self) -> bool {
+        let hidden = self.swapchain;
+        let mut ahead = vec![];
+        while ahead.len() < 4 && !self.driver.now().chains[&hidden.as_raw()].free.is_empty() {
+            ahead.push(self.draw());
+        }
+        self.pace(Pace::Hidden);
+        let mut there = true;
+        for drawn in ahead {
+            // a frame goes with the swapchain it was drawn for
+            there = there && (self.swapchain != hidden || self.present(drawn));
+        }
+        self.pace(Pace::PerWait);
+        there
+    }
+
+    /// One frame. Says whether the game's device is still there.
     unsafe fn play(&mut self) -> bool {
-        let mut r = match self.draw() {
+        let drawn = self.draw();
+        self.present(drawn)
+    }
+
+    /// Shows what was drawn, and does what a game does about the answer.
+    unsafe fn present(&mut self, drawn: Result<(u32, Vec<vk::Semaphore>), vk::Result>) -> bool {
+        let mut r = match drawn {
             Ok((i, ready)) => match self.show(i, &ready) {
                 r if no_memory(r) && self.drops => {
                     // only its own drawing can still use its semaphores, and that is waited for
@@ -879,15 +1042,15 @@ struct Played {
 }
 
 /// Seven frames in one swapchain, which is then destroyed, and ten in the next, with the layer's calls of these numbers answered
-/// so. A game that loses its device goes on with a new one.
-fn play(multiplier: u32, layers: u32, drops: bool, refuse: &[(usize, vk::Result)]) -> Played {
+/// so. A game that loses its device goes on with a new one. One that hides its window does it after the third frame.
+fn play(multiplier: u32, layers: u32, drops: bool, hides: bool, refuse: &[(usize, vk::Result)]) -> Played {
     unsafe {
         let mut game = Game::new(multiplier, layers);
         game.drops = drops;
         game.driver.now().refuse = refuse.iter().copied().collect();
         let mut there = game.renew() == OK;
-        for _ in 0..7 {
-            there = there && game.play();
+        for n in 0..7 {
+            there = there && (n != 3 || !hides || game.hide()) && game.play();
         }
         game.drop_swapchain();
         let calls = std::mem::take(&mut game.driver.now().calls);
@@ -916,20 +1079,18 @@ fn play(multiplier: u32, layers: u32, drops: bool, refuse: &[(usize, vk::Result)
 #[test]
 fn whatever_the_driver_answers_the_game_goes_on() {
     let mut faults = vec![];
-    for (multiplier, layers) in (2..=MAX_MULTIPLIER).flat_map(|m| [(m, 1), (m, 2)]) {
+    for (multiplier, layers, hides) in (2..=MAX_MULTIPLIER).flat_map(|m| [(m, 1, false), (m, 2, false), (m, 1, true), (m, 2, true)]) {
         let kind = if layers == 1 { "frames in between" } else { "copies" };
-        let good = play(multiplier, layers, false, &[]);
+        let kind = if hides { format!("{kind}, hidden for a while") } else { kind.into() };
+        let good = play(multiplier, layers, false, hides, &[]);
         assert!(good.faults.is_empty() && !good.stopped && !good.lost, "x{multiplier}, {kind}, nothing refused: {:?}", good.faults);
-        // the calls that make the frame generator, after the list of images and before the command pool. One that cannot be
-        // finished leaves behind what it had made so far: known, and a matter of its own
+        // the calls that make the frame generator, after the list of images and before the command pool
         let generator = 3..good.calls.iter().position(|c| *c == "vkCreateCommandPool").unwrap();
         for (n, call) in good.calls.iter().enumerate() {
             for (drops, &answer) in [false, true].into_iter().flat_map(|d| answers(call).iter().map(move |a| (d, a))) {
-                let mut played = play(multiplier, layers, drops, &[(n, answer)]);
-                if generator.contains(&n) {
-                    played.faults.retain(|f| !f.starts_with("destroying the device"));
-                }
-                if played.stopped && (generator.contains(&n) || answer == vk::Result::SUBOPTIMAL_KHR) {
+                let mut played = play(multiplier, layers, drops, hides, &[(n, answer)]);
+                let harmless = [vk::Result::SUBOPTIMAL_KHR, vk::Result::TIMEOUT].contains(&answer);
+                if played.stopped && (generator.contains(&n) || harmless) {
                     played.faults.push("the added frames stop, though the swapchain is as good as before".into());
                 }
                 faults.extend(played.faults.first().map(|f| format!("x{multiplier}, {kind}, call {n} ({call}) answers {answer:?}: {f}")));
@@ -943,10 +1104,10 @@ fn whatever_the_driver_answers_the_game_goes_on() {
 #[test]
 fn a_present_that_cannot_be_undone_counts_as_a_lost_device() {
     let answer = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-    let own = play(2, 1, false, &[]).calls.iter().rposition(|c| *c == "vkQueuePresentKHR").unwrap();
-    assert!(!play(2, 1, false, &[(own, answer)]).lost);
+    let own = play(2, 1, false, false, &[]).calls.iter().rposition(|c| *c == "vkQueuePresentKHR").unwrap();
+    assert!(!play(2, 1, false, false, &[(own, answer)]).lost);
     for undoing in own + 1..=own + 4 {
-        let played = play(2, 1, false, &[(own, answer), (undoing, answer)]);
+        let played = play(2, 1, false, false, &[(own, answer), (undoing, answer)]);
         assert!(played.lost && played.faults.is_empty(), "{:?} refused as well: {:?}", played.calls[undoing], played.faults);
     }
 }
@@ -966,6 +1127,82 @@ fn a_replaced_swapchain_is_asked_for_no_more_images() {
         game.play();
         assert!(!game.ever_stopped, "the new swapchain gets its added frames");
         assert_eq!(game.end(), [""; 0]);
+    }
+}
+
+/// A game that would go on while nobody sees its window goes on: the layer waits once, longer than a screen ever takes, and from then
+/// on only asks. When images come again, the frames get their added ones again.
+#[test]
+fn a_hidden_window_does_not_hold_up_the_game() {
+    for (multiplier, layers, pace) in
+        (2..=MAX_MULTIPLIER).flat_map(|m| [(m, 1, Pace::AtOnce), (m, 1, Pace::PerWait), (m, 2, Pace::AtOnce), (m, 2, Pace::PerWait)])
+    {
+        unsafe {
+            let mut game = Game::new(multiplier, layers);
+            assert_eq!(game.renew(), OK);
+            for _ in 0..3 {
+                game.play();
+            }
+            // the layer has multiplier - 2 images left
+            let ahead: Vec<_> = (0..4).map(|_| game.draw().unwrap()).collect();
+            game.pace(Pace::Hidden);
+            let mut added = vec![];
+            for (i, ready) in ahead {
+                assert_eq!(game.show(i, &ready), OK);
+                added.push(game.added);
+            }
+            assert_eq!(added, [multiplier - 2, 0, 0, 0]);
+            let limits = std::mem::take(&mut game.driver.now().ran_out);
+            let four_refreshes_of_a_film = 4 * 1_000_000_000 / 24;
+            assert!((four_refreshes_of_a_film..u64::MAX).contains(&limits[0]), "waits for up to {} ns", limits[0]);
+            assert_eq!(limits[1..], [0, 0, 0], "and then only asks");
+
+            game.pace(pace);
+            let mut without = 0;
+            while game.play() && game.added == 0 {
+                without += 1;
+                assert!(without < 3 + multiplier, "every image has come back by now");
+            }
+            assert_eq!((game.added, &game.moments), (multiplier - 1, &vec![]), "no frame before it was copied");
+            assert!(pace == Pace::PerWait || without == 0);
+            // and waits for them again, as before
+            game.pace(Pace::PerWait);
+            for _ in 0..5 {
+                game.play();
+                assert_eq!((game.added, game.moments.is_empty()), (multiplier - 1, layers == 2 || copy_mode()));
+            }
+            assert_eq!(game.end(), [""; 0]);
+        }
+    }
+}
+
+/// That some images come back is no reason to wait for more: with one on the screen and one in the game's hands, there is none for the
+/// layer, and each wait would run out.
+#[test]
+fn images_that_only_the_game_gets_are_waited_for_once() {
+    for multiplier in 2..=MAX_MULTIPLIER {
+        unsafe {
+            let mut game = Game::new(multiplier, 1);
+            assert_eq!(game.renew(), OK);
+            for _ in 0..3 {
+                game.play();
+            }
+            // the game keeps all but the one it goes on with
+            let mut kept: Vec<_> = (0..multiplier + 2).map(|_| game.draw().unwrap()).collect();
+            game.present(Ok(kept.pop().unwrap()));
+            for _ in 0..20 {
+                game.play();
+                assert_eq!(game.added, 0);
+            }
+            let limits = std::mem::take(&mut game.driver.now().ran_out);
+            assert_eq!(limits.iter().filter(|limit| **limit > 0).count(), 1, "waits again and again: {limits:?}");
+            for drawn in kept {
+                game.present(Ok(drawn));
+            }
+            game.play();
+            assert_eq!(game.added, multiplier - 1);
+            assert_eq!(game.end(), [""; 0]);
+        }
     }
 }
 
