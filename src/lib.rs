@@ -19,6 +19,7 @@
 
 mod gen;
 mod loader;
+mod modes;
 #[cfg(test)]
 mod standin;
 
@@ -403,8 +404,11 @@ unsafe extern "system" fn get_device_queue2(device: vk::Device, info: *const vk:
 
 /// What the layer changes in a swapchain: room for the frames it adds, copies into and out of its images, and FIFO
 /// presentation (one image per refresh: that is what spaces the added frames evenly). False, and nothing is changed, when the
-/// surface has no room for the added frames, or allows no copies.
+/// surface has no room for the added frames, or allows no copies, or when the game shares its one image with the screen.
 fn adjust_swapchain(info: &mut vk::SwapchainCreateInfoKHR<'_>, multiplier: u32, surface: Option<&vk::SurfaceCapabilitiesKHR>) -> bool {
+    if matches!(info.present_mode, vk::PresentModeKHR::SHARED_DEMAND_REFRESH | vk::PresentModeKHR::SHARED_CONTINUOUS_REFRESH) {
+        return false;
+    }
     let copies = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
     // one for each added frame, and one to spare where there can be
     let mut images = info.min_image_count + multiplier;
@@ -441,9 +445,19 @@ unsafe extern "system" fn create_swapchain(
         let r = (f.get_physical_device_surface_capabilities_khr)(*pd, mine.surface, &mut s);
         (r == vk::Result::SUCCESS).then_some(s)
     });
-    if !adjust_swapchain(&mut mine, d.multiplier, surface.as_ref()) {
-        log!("the surface has no room for added frames, or allows no copies; this swapchain is left alone");
+    if modes::has_other_usage(mine.p_next) || !adjust_swapchain(&mut mine, d.multiplier, surface.as_ref()) {
+        log!("no room for added frames, or no copies allowed; this swapchain is left alone");
         return (d.swap.create_swapchain_khr)(device, info, alloc, out);
+    }
+    // the modes the game may switch to at a present: it stays with FIFO (see queue_present)
+    let listed = modes::changed(mine.p_next, vk::StructureType::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT, |_| vec![mine.present_mode]);
+    match &listed {
+        Ok(None) => {}
+        Ok(Some(chain)) => mine.p_next = chain.first,
+        Err(t) => {
+            log!("the swapchain comes with something unknown ({}); this one is left alone", t.as_raw());
+            return (d.swap.create_swapchain_khr)(device, info, alloc, out);
+        }
     }
     let mut r = (d.swap.create_swapchain_khr)(device, &mine, alloc, out);
     if r != vk::Result::SUCCESS {
@@ -459,11 +473,12 @@ unsafe extern "system" fn create_swapchain(
     }
     if r != vk::Result::SUCCESS {
         // the swapchain is there all the same, and the game can use it
-        log!("the swapchain's images could not be listed ({r:?}); this one is left alone");
-        return vk::Result::SUCCESS;
+        log!("the swapchain's images could not be listed ({r:?}); this one gets no added frames");
+        images.clear();
     }
-    log!("swapchain {}x{}, {} images", mine.image_extent.width, mine.image_extent.height, n);
+    log!("swapchain {}x{}, {} images", mine.image_extent.width, mine.image_extent.height, images.len());
     let data = SwapchainData {
+        given_up: images.is_empty(),
         images,
         extent: mine.image_extent,
         layers: mine.image_array_layers.max(1),
@@ -471,7 +486,6 @@ unsafe extern "system" fn create_swapchain(
         slots: vec![],
         ready: vec![],
         gen: None,
-        given_up: false,
         stalled: None,
         next: 0,
         since: Instant::now(),
@@ -616,7 +630,17 @@ unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::Prese
     let k = key(queue);
     let Some(d) = device_data(k) else { return vk::Result::ERROR_DEVICE_LOST };
     let present = d.swap.queue_present_khr;
-    let p = &*info;
+    // a mode the game names for this frame: a swapchain of the layer's knows none but FIFO, also once it gets no more added frames
+    let mut p = *info;
+    let named = modes::changed(p.p_next, vk::StructureType::SWAPCHAIN_PRESENT_MODE_INFO_EXT, |named| {
+        let chains = std::slice::from_raw_parts(p.p_swapchains, named.len());
+        let ours = |c: &vk::SwapchainKHR| swapchain_data(k, *c).is_some();
+        named.iter().zip(chains).map(|(mode, c)| if ours(c) { vk::PresentModeKHR::FIFO } else { *mode }).collect()
+    });
+    if let Ok(Some(chain)) = &named {
+        p.p_next = chain.first;
+    }
+    let (p, info) = (&p, &p as *const vk::PresentInfoKHR<'_>);
     // one swapchain at a time; anything else (or a swapchain the layer left alone) goes straight through
     let known = if p.swapchain_count == 1 { swapchain_data(k, *p.p_swapchains) } else { None };
     let Some(sc) = known else {
@@ -1075,6 +1099,9 @@ mod tests {
             .image_usage
             .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST));
         assert_eq!(i.present_mode, vk::PresentModeKHR::FIFO);
+        // one image, shown while the game draws into it
+        let mut shared = asked.present_mode(vk::PresentModeKHR::SHARED_CONTINUOUS_REFRESH);
+        assert!(!adjust_swapchain(&mut shared, 2, None) && shared.min_image_count == 3);
         // what the surface allows: enough, just enough, too few, and no copies
         let copies = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         for (most, usage, images) in [
