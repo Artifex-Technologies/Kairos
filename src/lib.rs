@@ -109,6 +109,7 @@ unsafe fn key<H: Handle>(h: H) -> usize {
 struct InstanceData {
     next_gipa: vk::PFN_vkGetInstanceProcAddr,
     inst: ash::Instance,
+    surface: ash::khr::surface::InstanceFn,
 }
 
 struct DeviceData {
@@ -116,6 +117,8 @@ struct DeviceData {
     next_gdpa: vk::PFN_vkGetDeviceProcAddr,
     dev: ash::Device,
     swap: ash::khr::swapchain::DeviceFn,
+    /// for what a surface allows; None: not known, and the driver says so when a swapchain is made
+    surface: Option<(vk::PhysicalDevice, ash::khr::surface::InstanceFn)>,
     set_loader_data: Option<SetDeviceLoaderData>,
     mem: vk::PhysicalDeviceMemoryProperties,
     /// nanoseconds per timestamp tick
@@ -264,11 +267,12 @@ unsafe extern "system" fn get_instance_proc_addr(instance: vk::Instance, name: *
     if let Some(f) = hook(n) {
         return Some(f);
     }
-    let next = state().instances.get(&key(instance)).map(|i| i.next_gipa);
-    match next {
-        Some(gipa) if !instance.is_null() => gipa(instance, name),
-        _ => None,
+    // (without an instance only what the loader answers itself can be asked for)
+    if instance.is_null() {
+        return None;
     }
+    let next = state().instances.get(&key(instance)).map(|i| i.next_gipa);
+    next.and_then(|gipa| gipa(instance, name))
 }
 
 unsafe extern "system" fn get_device_proc_addr(device: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
@@ -277,6 +281,9 @@ unsafe extern "system" fn get_device_proc_addr(device: vk::Device, name: *const 
         if let Some(f) = hook(n) {
             return Some(f);
         }
+    }
+    if device.is_null() {
+        return None;
     }
     let next = state().devices.get(&key(device)).map(|d| d.next_gdpa);
     next.and_then(|gdpa| gdpa(device, name))
@@ -302,9 +309,10 @@ unsafe extern "system" fn create_instance(
         return r;
     }
     let instance = *out;
-    let inst =
-        ash::Instance::load_with(|name| next_gipa(instance, name.as_ptr()).map_or(std::ptr::null(), |f| f as *const c_void), instance);
-    state().instances.insert(key(instance), InstanceData { next_gipa, inst });
+    let load = |name: &CStr| next_gipa(instance, name.as_ptr()).map_or(std::ptr::null(), |f| f as *const c_void);
+    let inst = ash::Instance::load_with(load, instance);
+    let surface = ash::khr::surface::InstanceFn::load(load);
+    state().instances.insert(key(instance), InstanceData { next_gipa, inst, surface });
     log!("on (multiplier {}) in {}", multiplier(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
     r
 }
@@ -340,7 +348,7 @@ unsafe extern "system" fn create_device(
     let dev = ash::Device::load_with(load, device);
     let swap = ash::khr::swapchain::DeviceFn::load(load);
     // a physical device's loader table is its instance's
-    let inst = state().instances.get(&key(pd)).map(|i| i.inst.clone());
+    let (inst, surface) = state().instances.get(&key(pd)).map(|i| (i.inst.clone(), (pd, i.surface.clone()))).unzip();
     let mem = inst.as_ref().map(|i| i.get_physical_device_memory_properties(pd)).unwrap_or_default();
     let ts_period = inst.as_ref().map(|i| i.get_physical_device_properties(pd).limits.timestamp_period).unwrap_or(1.0);
     let data = DeviceData {
@@ -348,6 +356,7 @@ unsafe extern "system" fn create_device(
         next_gdpa,
         dev,
         swap,
+        surface,
         set_loader_data,
         mem,
         ts_period,
@@ -393,11 +402,25 @@ unsafe extern "system" fn get_device_queue2(device: vk::Device, info: *const vk:
 // --- swapchains -------------------------------------------------------------------------------------------------------
 
 /// What the layer changes in a swapchain: room for the frames it adds, copies into and out of its images, and FIFO
-/// presentation (one image per refresh: that is what spaces the added frames evenly).
-pub fn adjust_swapchain(info: &mut vk::SwapchainCreateInfoKHR<'_>, multiplier: u32) {
-    info.min_image_count += multiplier;
-    info.image_usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+/// presentation (one image per refresh: that is what spaces the added frames evenly). False, and nothing is changed, when the
+/// surface has no room for the added frames, or allows no copies.
+fn adjust_swapchain(info: &mut vk::SwapchainCreateInfoKHR<'_>, multiplier: u32, surface: Option<&vk::SurfaceCapabilitiesKHR>) -> bool {
+    let copies = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    // one for each added frame, and one to spare where there can be
+    let mut images = info.min_image_count + multiplier;
+    if let Some(s) = surface {
+        // (0: as many as there is memory for)
+        if s.max_image_count > 0 {
+            images = images.min(s.max_image_count);
+        }
+        if images + 1 < info.min_image_count + multiplier || !s.supported_usage_flags.contains(copies) {
+            return false;
+        }
+    }
+    info.min_image_count = images;
+    info.image_usage |= copies;
     info.present_mode = vk::PresentModeKHR::FIFO;
+    true
 }
 
 unsafe extern "system" fn create_swapchain(
@@ -413,7 +436,15 @@ unsafe extern "system" fn create_swapchain(
     if let Some(old) = swapchain_data(k, mine.old_swapchain) {
         locked(&old).given_up = true;
     }
-    adjust_swapchain(&mut mine, d.multiplier);
+    let surface = d.surface.as_ref().and_then(|(pd, f)| {
+        let mut s = vk::SurfaceCapabilitiesKHR::default();
+        let r = (f.get_physical_device_surface_capabilities_khr)(*pd, mine.surface, &mut s);
+        (r == vk::Result::SUCCESS).then_some(s)
+    });
+    if !adjust_swapchain(&mut mine, d.multiplier, surface.as_ref()) {
+        log!("the surface has no room for added frames, or allows no copies; this swapchain is left alone");
+        return (d.swap.create_swapchain_khr)(device, info, alloc, out);
+    }
     let mut r = (d.swap.create_swapchain_khr)(device, &mine, alloc, out);
     if r != vk::Result::SUCCESS {
         // the surface may not allow it (too many images, no copies): the game gets its swapchain as asked, untouched
@@ -1037,11 +1068,26 @@ mod tests {
             .min_image_count(3)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .present_mode(vk::PresentModeKHR::MAILBOX);
-        adjust_swapchain(&mut i, 2);
+        let asked = i;
+        assert!(adjust_swapchain(&mut i, 2, None));
         assert_eq!(i.min_image_count, 5);
         assert!(i
             .image_usage
             .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST));
         assert_eq!(i.present_mode, vk::PresentModeKHR::FIFO);
+        // what the surface allows: enough, just enough, too few, and no copies
+        let copies = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        for (most, usage, images) in [
+            (0, copies, Some(5)),
+            (8, copies, Some(5)),
+            (4, copies, Some(4)),
+            (3, copies, None),
+            (0, vk::ImageUsageFlags::TRANSFER_DST, None),
+        ] {
+            let s = vk::SurfaceCapabilitiesKHR::default().max_image_count(most).supported_usage_flags(usage);
+            let mut i = asked;
+            assert_eq!(adjust_swapchain(&mut i, 2, Some(&s)).then_some(i.min_image_count), images, "at most {most}, {usage:?}");
+            assert!(images.is_some() || (i.min_image_count, i.image_usage, i.present_mode) == (3, asked.image_usage, asked.present_mode));
+        }
     }
 }

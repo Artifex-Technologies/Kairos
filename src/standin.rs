@@ -34,6 +34,12 @@ struct Now {
     /// signalled fences and semaphores; a semaphore also when something under way will signal it
     signalled: HashSet<u64>,
     cmds: HashMap<u64, Cmd>,
+    /// the family of each queue that was asked for, and of each command pool
+    families: HashMap<u64, u32>,
+    /// how many images a swapchain can have (0: any number)
+    most: u32,
+    /// the handle the next swapchain gets: another device may have given out the same
+    next_chain: Option<u64>,
     chains: HashMap<u64, Chain>,
     layouts: HashMap<u64, vk::ImageLayout>,
     /// the limits of the layer's waits for an image, and of those that brought none
@@ -172,6 +178,7 @@ impl Driver {
                 next_gdpa: proc_addr,
                 dev: ash::Device::load_with(function, handle),
                 swap: ash::khr::swapchain::DeviceFn::load(function),
+                surface: Some((vk::PhysicalDevice::from_raw(handle.as_raw()), ash::khr::surface::InstanceFn::load(function))),
                 set_loader_data: None,
                 mem,
                 ts_period: 1.0,
@@ -311,7 +318,6 @@ macro_rules! objects {
 objects! {
     create_fence destroy_fence "vkCreateFence" FenceCreateInfo Fence
     create_semaphore destroy_semaphore "vkCreateSemaphore" SemaphoreCreateInfo Semaphore
-    create_command_pool destroy_command_pool "vkCreateCommandPool" CommandPoolCreateInfo CommandPool
     create_query_pool destroy_query_pool "vkCreateQueryPool" QueryPoolCreateInfo QueryPool
     create_image destroy_image "vkCreateImage" ImageCreateInfo Image
     allocate_memory free_memory "vkAllocateMemory" MemoryAllocateInfo DeviceMemory
@@ -522,7 +528,7 @@ unsafe extern "system" fn queue_submit(queue: vk::Queue, n: u32, submits: *const
         return r;
     }
     // done, or the device is lost: the specification counts that as submitted too
-    let Now { signalled, cmds, chains, layouts, work, wrong, .. } = &mut *now;
+    let Now { signalled, cmds, chains, layouts, work, wrong, families, .. } = &mut *now;
     let fence = fence.as_raw();
     if signalled.contains(&fence) || (fence != 0 && work.iter().any(|w| w.fence == fence)) {
         wrong.push("submits with a fence that was not reset".into());
@@ -542,6 +548,9 @@ unsafe extern "system" fn queue_submit(queue: vk::Queue, n: u32, submits: *const
         for c in list(s.p_command_buffers, s.command_buffer_count) {
             let handle = c.as_raw();
             let c = cmds.get_mut(&handle).unwrap();
+            if families.get(&c.pool) != families.get(&queue.as_raw()) {
+                wrong.push("submits a command buffer from the pool of another queue family".into());
+            }
             if !std::mem::take(&mut c.ready) {
                 wrong.push("submits a command buffer that is not ready".into());
             }
@@ -580,13 +589,39 @@ unsafe extern "system" fn queue_submit(queue: vk::Queue, n: u32, submits: *const
     r
 }
 
+unsafe extern "system" fn create_command_pool(
+    device: vk::Device,
+    info: *const vk::CommandPoolCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::CommandPool,
+) -> vk::Result {
+    let mut now = of(device).now();
+    let r = now.make("vkCreateCommandPool", out);
+    now.families.insert((*out).as_raw(), (*info).queue_family_index);
+    r
+}
+
+unsafe extern "system" fn destroy_command_pool(device: vk::Device, h: vk::CommandPool, _: *const vk::AllocationCallbacks<'_>) {
+    of(device).now().unmake(h.as_raw());
+}
+
+unsafe extern "system" fn surface_limits(pd: vk::PhysicalDevice, _: vk::SurfaceKHR, out: *mut vk::SurfaceCapabilitiesKHR) -> vk::Result {
+    let mut now = of(pd).now();
+    let r = now.answer("vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    if r == OK {
+        (*out).max_image_count = now.most;
+        (*out).supported_usage_flags = vk::ImageUsageFlags::from_raw(0xff);
+    }
+    r
+}
+
 unsafe extern "system" fn make_swapchain(
     device: vk::Device,
     info: *const vk::SwapchainCreateInfoKHR<'_>,
     _: *const vk::AllocationCallbacks<'_>,
     out: *mut vk::SwapchainKHR,
 ) -> vk::Result {
-    let mut now = of(device).now();
+    let mut now = of(device).enter("vkCreateSwapchainKHR");
     // the old one counts as replaced even if the new one cannot be made (the specification)
     if let Some(old) = now.chains.get_mut(&(*info).old_swapchain.as_raw()) {
         old.replaced = true;
@@ -594,6 +629,14 @@ unsafe extern "system" fn make_swapchain(
     let r = now.make("vkCreateSwapchainKHR", out);
     if r == OK {
         let n = (*info).min_image_count;
+        if now.most > 0 && n > now.most {
+            now.wrong.push("asks for more images than the surface allows".into());
+        }
+        if let Some(h) = now.next_chain.take() {
+            now.alive.remove(&(*out).as_raw());
+            now.alive.insert(h, "vkCreateSwapchainKHR");
+            *out = vk::SwapchainKHR::from_raw(h);
+        }
         let chain = Chain { images: (0..n).map(|_| fresh()).collect(), free: (0..n).collect(), ..Default::default() };
         now.chains.insert((*out).as_raw(), chain);
     }
@@ -710,8 +753,9 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     r
 }
 
-unsafe extern "system" fn device_queue(device: vk::Device, _: u32, index: u32, out: *mut vk::Queue) {
-    *out = vk::Queue::from_raw(&raw const of(device).tables[1 + index as usize] as u64);
+unsafe extern "system" fn device_queue(device: vk::Device, family: u32, _: u32, out: *mut vk::Queue) {
+    *out = vk::Queue::from_raw(&raw const of(device).tables[family as usize] as u64);
+    of(device).enter("vkGetDeviceQueue").families.insert((*out).as_raw(), family);
 }
 
 unsafe extern "system" fn drop_device(device: vk::Device, _: *const vk::AllocationCallbacks<'_>) {
@@ -781,6 +825,7 @@ fn function(name: &CStr) -> *const c_void {
         b"vkDeviceWaitIdle" => device_wait_idle as vk::PFN_vkDeviceWaitIdle as _,
         b"vkGetDeviceQueue" => device_queue as vk::PFN_vkGetDeviceQueue as _,
         b"vkDestroyDevice" => drop_device as vk::PFN_vkDestroyDevice as _,
+        b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => surface_limits as vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR as _,
         b"vkCreateSwapchainKHR" => make_swapchain as vk::PFN_vkCreateSwapchainKHR as _,
         b"vkDestroySwapchainKHR" => drop_swapchain as vk::PFN_vkDestroySwapchainKHR as _,
         b"vkGetSwapchainImagesKHR" => swapchain_images as vk::PFN_vkGetSwapchainImagesKHR as _,
@@ -819,13 +864,13 @@ struct Game {
 
 impl Game {
     unsafe fn new(multiplier: u32, layers: u32) -> Game {
-        Game::on(Driver::new(multiplier), 0, layers)
+        Game::on(Driver::new(multiplier), 1, layers)
     }
 
-    /// A game on this device and queue; two on one device are two windows of the same.
+    /// A game on this device and queue (each is a family of its own, 1 or 2); two on one device are two windows of the same.
     unsafe fn on(driver: Arc<Driver>, queue: u32, layers: u32) -> Game {
         let mut q = vk::Queue::null();
-        get_device_queue(driver.device(), 0, queue, &mut q);
+        get_device_queue(driver.device(), queue, 0, &mut q);
         let (swapchain, drawn, mine, moments, faults) = Default::default();
         let (drops, kept, stopped, ever_stopped) = Default::default();
         Game { driver, queue: q, swapchain, layers, drops, drawn, mine, frame: 0, added: 0, moments, kept, stopped, ever_stopped, faults }
@@ -1085,7 +1130,7 @@ fn whatever_the_driver_answers_the_game_goes_on() {
         let good = play(multiplier, layers, false, hides, &[]);
         assert!(good.faults.is_empty() && !good.stopped && !good.lost, "x{multiplier}, {kind}, nothing refused: {:?}", good.faults);
         // the calls that make the frame generator, after the list of images and before the command pool
-        let generator = 3..good.calls.iter().position(|c| *c == "vkCreateCommandPool").unwrap();
+        let generator = 4..good.calls.iter().position(|c| *c == "vkCreateCommandPool").unwrap();
         for (n, call) in good.calls.iter().enumerate() {
             for (drops, &answer) in [false, true].into_iter().flat_map(|d| answers(call).iter().map(move |a| (d, a))) {
                 let mut played = play(multiplier, layers, drops, hides, &[(n, answer)]);
@@ -1109,6 +1154,94 @@ fn a_present_that_cannot_be_undone_counts_as_a_lost_device() {
     for undoing in own + 1..=own + 4 {
         let played = play(2, 1, false, false, &[(own, answer), (undoing, answer)]);
         assert!(played.lost && played.faults.is_empty(), "{:?} refused as well: {:?}", played.calls[undoing], played.faults);
+    }
+}
+
+/// A swapchain counts as replaced also when none could be made in its place.
+#[test]
+fn a_swapchain_that_was_to_be_replaced_is_asked_for_no_more_images() {
+    unsafe {
+        let mut game = Game::new(2, 1);
+        assert_eq!(game.renew(), OK);
+        game.play();
+        let (i, ready) = game.draw().unwrap();
+        let at = game.driver.now().calls.len();
+        // as adjusted, and as the game asked for it
+        let refused = [1, 2].map(|n| (at + n, vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+        game.driver.now().refuse = refused.into_iter().collect();
+        assert!(game.next_swapchain().is_err());
+        assert_eq!((game.show(i, &ready), game.added), (OK, 0));
+        assert_eq!(game.end(), [""; 0]);
+    }
+}
+
+/// Two devices can give out the same number for a swapchain of theirs.
+#[test]
+fn a_swapchain_belongs_to_its_device() {
+    unsafe {
+        let (mut one, mut two) = (Game::new(2, 1), Game::new(3, 1));
+        assert_eq!(one.renew(), OK);
+        two.driver.now().next_chain = Some(one.swapchain.as_raw());
+        assert_eq!((two.renew(), two.swapchain), (OK, one.swapchain));
+        for _ in 0..4 {
+            one.play();
+            two.play();
+            assert_eq!((one.added, two.added), (1, 2));
+        }
+        assert_eq!(two.end(), [""; 0]);
+        one.play();
+        assert_eq!(one.added, 1);
+        assert_eq!(one.end(), [""; 0]);
+    }
+}
+
+/// A game that ends without letting go of its swapchain: what the layer made for it goes with the device.
+#[test]
+fn a_device_that_goes_with_a_swapchain_left_takes_the_layers_things_along() {
+    unsafe {
+        let mut game = Game::new(2, 1);
+        assert_eq!(game.renew(), OK);
+        for _ in 0..3 {
+            game.play();
+        }
+        let _ = device_wait_idle(game.driver.device());
+        for h in std::mem::take(&mut game.mine) {
+            game.driver.now().alive.remove(&h);
+        }
+        game.driver.now().chains.clear();
+        game.layer("destroying the device", |device| destroy_device(device, std::ptr::null()));
+        let left = "destroying the device: destroys the device and leaves behind what these made: vkCreateSwapchainKHR";
+        assert_eq!(game.faults, [left]);
+    }
+}
+
+/// A surface that allows few images: with room for the added frames they are shown, without any the game gets what it asked for.
+#[test]
+fn a_swapchain_has_no_more_images_than_its_surface_allows() {
+    for multiplier in 2..=MAX_MULTIPLIER {
+        for (most, images, added) in [(0, 3 + multiplier, multiplier - 1), (2 + multiplier, 2 + multiplier, multiplier - 1), (3, 3, 0)] {
+            unsafe {
+                let mut game = Game::new(multiplier, 1);
+                game.driver.now().most = most;
+                assert_eq!(game.renew(), OK);
+                assert_eq!(game.driver.now().chains[&game.swapchain.as_raw()].images.len(), images as usize);
+                for _ in 0..5 {
+                    game.play();
+                    assert_eq!(game.added, added, "x{multiplier}, at most {most}");
+                }
+                assert_eq!(game.end(), [""; 0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn without_an_instance_or_a_device_there_is_an_answer() {
+    unsafe {
+        for (name, there) in [(c"vkCreateInstance", true), (c"vkEnumerateInstanceVersion", false)] {
+            assert_eq!(get_instance_proc_addr(vk::Instance::null(), name.as_ptr()).is_some(), there);
+        }
+        assert!(get_device_proc_addr(vk::Device::null(), c"vkQueueSubmit".as_ptr()).is_none());
     }
 }
 
@@ -1209,7 +1342,7 @@ fn images_that_only_the_game_gets_are_waited_for_once() {
 /// While one thread stands in the driver because its window is hidden, the others get on.
 #[test]
 fn a_hidden_window_holds_up_nobody_else() {
-    for call in ["vkAcquireNextImageKHR", "vkQueuePresentKHR"] {
+    for call in ["vkAcquireNextImageKHR", "vkQueuePresentKHR", "vkCreateSwapchainKHR", "vkGetDeviceQueue"] {
         unsafe {
             let mut hidden = Game::new(2, 1);
             assert_eq!(hidden.renew(), OK);
@@ -1217,7 +1350,18 @@ fn a_hidden_window_holds_up_nobody_else() {
             let driver = hidden.driver.clone();
             let presenting = std::thread::spawn(move || {
                 hidden.driver.now().hold = Some((std::thread::current().id(), call));
-                let r = hidden.show(i, &ready);
+                let r = match call {
+                    "vkCreateSwapchainKHR" => {
+                        let next = hidden.next_swapchain();
+                        hidden.drop_swapchain();
+                        next.map(|next| hidden.swapchain = next).err().unwrap_or(OK)
+                    }
+                    "vkGetDeviceQueue" => {
+                        get_device_queue(hidden.driver.device(), 1, 0, &mut hidden.queue);
+                        hidden.show(i, &ready)
+                    }
+                    _ => hidden.show(i, &ready),
+                };
                 (hidden, r)
             });
             let wait = driver.moved.wait_timeout_while(driver.now(), Duration::from_secs(10), |now| !now.held).unwrap();
@@ -1233,7 +1377,7 @@ fn a_hidden_window_holds_up_nobody_else() {
                     // the layer knows no instance here, and has looked for one
                     assert!(get_instance_proc_addr(vk::Instance::from_raw(driver.device().as_raw()), name).is_none());
                     done.send("vkGetInstanceProcAddr").unwrap();
-                    let mut window = Game::on(driver, 1, 1);
+                    let mut window = Game::on(driver, 2, 1);
                     done.send("vkGetDeviceQueue").unwrap();
                     assert_eq!(window.renew(), OK);
                     done.send("vkCreateSwapchainKHR").unwrap();
