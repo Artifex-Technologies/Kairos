@@ -21,6 +21,8 @@ native Vulkan games and every Proton game (DXVK and VKD3D-Proton draw through Vu
 
 1. **Swapchain:** when the game makes its swapchain the layer asks for `multiplier` more images, copy usage, and FIFO
    presentation (one image per refresh, which is what spaces the frames evenly).
+   A game can list more present modes for a swapchain and name one with each frame (swapchain maintenance, as DXVK does): both
+   say FIFO on their way to the driver, in copies of what the game handed in (src/modes.rs).
 2. **Present:** for each game frame, the layer acquires `multiplier - 1` more images, draws the frames in between into
    them, presents them, then presents the game's frame. The game is held to refresh / multiplier; the screen gets the full
    refresh. One game frame of latency is inherent: the frames in between need the next game frame.

@@ -55,6 +55,11 @@ struct Now {
     /// the call to hold up, for one thread, and whether it stands in it
     hold: Option<(ThreadId, &'static str)>,
     held: bool,
+    /// what hung in the chain of the last swapchain or present, and the mode of the last present
+    chained: Vec<vk::StructureType>,
+    mode: vk::PresentModeKHR,
+    /// the number the game gave its last frame
+    id: u64,
     wrong: Vec<String>,
 }
 
@@ -93,6 +98,9 @@ struct Chain {
     /// another swapchain was made in its place
     replaced: bool,
     state: vk::Result,
+    /// the mode it was made with, and those it may switch to (none given: only that one)
+    mode: vk::PresentModeKHR,
+    modes: Vec<vk::PresentModeKHR>,
 }
 
 /// When a presented image comes onto the screen, which gives back the one before it.
@@ -162,6 +170,24 @@ unsafe fn list<'a, T>(p: *const T, n: u32) -> &'a [T] {
     } else {
         std::slice::from_raw_parts(p, n as usize)
     }
+}
+
+/// The structures in a chain, and the present modes in it.
+unsafe fn chained(mut p: *const c_void) -> (Vec<vk::StructureType>, Vec<vk::PresentModeKHR>) {
+    let (mut kinds, mut modes) = (vec![], vec![]);
+    while !p.is_null() {
+        let s = *(p as *const vk::BaseInStructure<'_>);
+        kinds.push(s.s_type);
+        if s.s_type == vk::StructureType::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT {
+            let m = &*(p as *const vk::SwapchainPresentModesCreateInfoEXT<'_>);
+            modes = list(m.p_present_modes, m.present_mode_count).to_vec();
+        } else if s.s_type == vk::StructureType::SWAPCHAIN_PRESENT_MODE_INFO_EXT {
+            let m = &*(p as *const vk::SwapchainPresentModeInfoEXT<'_>);
+            modes = list(m.p_present_modes, m.swapchain_count).to_vec();
+        }
+        p = s.p_next as *const c_void;
+    }
+    (kinds, modes)
 }
 
 impl Driver {
@@ -637,7 +663,15 @@ unsafe extern "system" fn make_swapchain(
             now.alive.insert(h, "vkCreateSwapchainKHR");
             *out = vk::SwapchainKHR::from_raw(h);
         }
-        let chain = Chain { images: (0..n).map(|_| fresh()).collect(), free: (0..n).collect(), ..Default::default() };
+        let (kinds, mut modes) = chained((*info).p_next);
+        let mode = (*info).present_mode;
+        if modes.is_empty() {
+            modes.push(mode);
+        } else if !modes.contains(&mode) {
+            now.wrong.push("makes a swapchain with a mode that is not in the list it comes with".into());
+        }
+        now.chained = kinds;
+        let chain = Chain { images: (0..n).map(|_| fresh()).collect(), free: (0..n).collect(), mode, modes, ..Default::default() };
         now.chains.insert((*out).as_raw(), chain);
     }
     r
@@ -724,7 +758,14 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
         return r;
     }
     let p = &*info;
-    let Now { signalled, chains, layouts, wrong, .. } = &mut *now;
+    let (kinds, modes) = chained(p.p_next);
+    let Now { signalled, chains, layouts, wrong, mode, chained, id, .. } = &mut *now;
+    if let Some(n) = kinds.iter().position(|k| *k == vk::StructureType::PRESENT_ID_KHR) {
+        let there = (0..n).fold(p.p_next, |s, _| (*(s as *const vk::BaseInStructure<'_>)).p_next as _);
+        let ids = &*(there as *const vk::PresentIdKHR<'_>);
+        *id = list(ids.p_present_ids, ids.swapchain_count)[0];
+    }
+    *chained = kinds;
     // refused or not, the semaphores are waited for and the image is given back (the specification)
     for s in list(p.p_wait_semaphores, p.wait_semaphore_count) {
         if !signalled.remove(&s.as_raw()) {
@@ -732,6 +773,10 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
         }
     }
     let c = chains.get_mut(&(*p.p_swapchains).as_raw()).expect("a swapchain that is not there");
+    *mode = modes.first().copied().unwrap_or(c.mode);
+    if !c.modes.contains(mode) {
+        wrong.push("presents with a mode the swapchain was not made for".into());
+    }
     let i = *p.p_image_indices;
     if c.taken.remove(&i).is_none() {
         wrong.push("presents an image that was not acquired".into());
@@ -846,6 +891,8 @@ struct Game {
     layers: u32,
     /// it does not present a frame again that was refused for lack of memory, but lets go of it and goes on with a new swapchain
     drops: bool,
+    /// it names the modes its swapchains may switch to, and one with each frame (swapchain maintenance), among other structures
+    switches: bool,
     /// the fence of what it drew last
     drawn: vk::Fence,
     /// its semaphores and fences, let go of at the end
@@ -872,8 +919,24 @@ impl Game {
         let mut q = vk::Queue::null();
         get_device_queue(driver.device(), queue, 0, &mut q);
         let (swapchain, drawn, mine, moments, faults) = Default::default();
-        let (drops, kept, stopped, ever_stopped) = Default::default();
-        Game { driver, queue: q, swapchain, layers, drops, drawn, mine, frame: 0, added: 0, moments, kept, stopped, ever_stopped, faults }
+        let (drops, switches, kept, stopped, ever_stopped) = Default::default();
+        Game {
+            driver,
+            queue: q,
+            swapchain,
+            layers,
+            drops,
+            switches,
+            drawn,
+            mine,
+            frame: 0,
+            added: 0,
+            moments,
+            kept,
+            stopped,
+            ever_stopped,
+            faults,
+        }
     }
 
     /// Calls the layer; what the driver finds wrong meanwhile is kept with what the game was doing.
@@ -892,7 +955,18 @@ impl Game {
             .min_image_count(3)
             .image_extent(vk::Extent2D { width: 64, height: 64 })
             .image_array_layers(self.layers)
+            .present_mode(vk::PresentModeKHR::MAILBOX)
             .old_swapchain(self.swapchain);
+        let modes = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE];
+        let mut formats = vk::ImageFormatListCreateInfo::default();
+        let mut modes = vk::SwapchainPresentModesCreateInfoEXT::default().present_modes(&modes);
+        let mut scaling = vk::SwapchainPresentScalingCreateInfoEXT::default();
+        let mut counter = vk::SwapchainCounterCreateInfoEXT::default();
+        let info = if self.switches {
+            info.push_next(&mut counter).push_next(&mut modes).push_next(&mut scaling).push_next(&mut formats)
+        } else {
+            info
+        };
         let mut new = vk::SwapchainKHR::null();
         self.layer("making a swapchain", |device| create_swapchain(device, &info, std::ptr::null(), &mut new)).result()?;
         Ok(new)
@@ -955,6 +1029,14 @@ impl Game {
         let mut info = vk::PresentInfoKHR::default().swapchains(&chains).image_indices(&images);
         if !ready.is_empty() {
             info = info.wait_semaphores(ready);
+        }
+        let (ids, modes) = ([self.frame as u64], [vk::PresentModeKHR::IMMEDIATE]);
+        let mut id = vk::PresentIdKHR::default().present_ids(&ids);
+        let mut mode = vk::SwapchainPresentModeInfoEXT::default().present_modes(&modes);
+        let mut regions = vk::PresentRegionsKHR::default();
+        let mut times = vk::PresentTimesInfoGOOGLE::default();
+        if self.switches {
+            info = info.push_next(&mut times).push_next(&mut mode).push_next(&mut id).push_next(&mut regions);
         }
         let (before, ran_out) = {
             let mut now = self.driver.now();
@@ -1232,6 +1314,68 @@ fn a_swapchain_has_no_more_images_than_its_surface_allows() {
                 assert_eq!(game.end(), [""; 0]);
             }
         }
+    }
+}
+
+/// A game that switches between present modes: with added frames each is shown with FIFO, and all else the game says stays; where there
+/// is no room for added frames it shows them as it likes.
+#[test]
+fn a_swapchain_with_added_frames_knows_no_mode_but_fifo() {
+    type T = vk::StructureType;
+    type M = vk::PresentModeKHR;
+    for (most, listed, mode, added) in [(0, vec![M::FIFO], M::FIFO, 1), (3, vec![M::MAILBOX, M::IMMEDIATE], M::IMMEDIATE, 0)] {
+        unsafe {
+            let mut game = Game::new(2, 1);
+            game.switches = true;
+            game.driver.now().most = most;
+            for _ in 0..2 {
+                assert_eq!(game.renew(), OK);
+                {
+                    let now = game.driver.now();
+                    assert_eq!(now.chains[&game.swapchain.as_raw()].modes, listed);
+                    let made = [
+                        T::IMAGE_FORMAT_LIST_CREATE_INFO,
+                        T::SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT,
+                        T::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT,
+                        T::SWAPCHAIN_COUNTER_CREATE_INFO_EXT,
+                    ];
+                    assert_eq!(now.chained, made);
+                }
+                for _ in 0..3 {
+                    game.play();
+                    let now = game.driver.now();
+                    assert_eq!((now.mode, game.added), (mode, added));
+                    let shown =
+                        [T::PRESENT_REGIONS_KHR, T::PRESENT_ID_KHR, T::SWAPCHAIN_PRESENT_MODE_INFO_EXT, T::PRESENT_TIMES_INFO_GOOGLE];
+                    assert_eq!((&now.chained[..], now.id), (&shown[..], game.frame as u64));
+                }
+            }
+            // one that gets no more added frames was still made for FIFO alone
+            let swapchain = swapchain_data(key(game.driver.device()), game.swapchain);
+            assert_eq!(swapchain.is_some(), added > 0);
+            if let Some(sc) = swapchain {
+                locked(&sc).given_up = true;
+                game.play();
+                assert_eq!((game.driver.now().mode, game.added), (M::FIFO, 0));
+            }
+            assert_eq!(game.end(), [""; 0]);
+        }
+    }
+}
+
+/// Before the modes there is a structure the layer does not know, and so cannot copy: the swapchain is the game's.
+#[test]
+fn a_chain_with_something_unknown_before_the_modes_is_left_alone() {
+    let list = [vk::PresentModeKHR::MAILBOX];
+    let mut modes = vk::SwapchainPresentModesCreateInfoEXT::default().present_modes(&list);
+    let mut unknown = vk::PresentIdKHR { s_type: vk::StructureType::from_raw(7), ..Default::default() };
+    unknown.p_next = &raw mut modes as *const c_void;
+    unsafe {
+        let kind = vk::StructureType::SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT;
+        let r = modes::changed(&raw const unknown as *const c_void, kind, |m| m.to_vec());
+        assert_eq!(r.err(), Some(unknown.s_type));
+        assert!(matches!(modes::changed(&raw const unknown as *const c_void, vk::StructureType::from_raw(8), |m| m.to_vec()), Ok(None)));
+        assert!(matches!(modes::changed(std::ptr::null(), kind, |m| m.to_vec()), Ok(None)));
     }
 }
 
