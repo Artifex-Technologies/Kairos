@@ -1,17 +1,42 @@
-# Kairos
-[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
+<h1 align="center">Kairos</h1>
 
-Frame generation for Labyrinth OS, as a Vulkan layer: more frames on the screen than the game draws, for native Vulkan
-games and Proton games alike. Our own: it needs no other app, and it is meant to run the generation on a second graphics
-card too. Named Kairos on 2026-11-07, for the Greek god of the right moment: the frames it adds are the moments between the
-game's own (it was "labyrinth-framegen" until then).
+<p align="center">More frames on the screen than the game draws.</p>
 
-**State (2026-11-05): an early preview.** The layer adds real in-between frames, made from estimated motion, at the right
-moments: vkcube 90 game frames a second and 180 on the screen; Stray (Unreal Engine 4 through Proton) 60 to 120; Dead Space 2
-(32-bit, at 3440x1440). It costs about 0.6 ms of the graphics card per game frame at 1080p. On Labyrinth OS it is in Agora
-(Frame generation, preview): put `kairos %command%` in a game's Steam launch options once, then choose Off / 2x / 3x /
-4x for that game in Settings > Games. On a real screen (2026-11-06) Dead Space 2 and Fallout 4 ran smoothly with it. A second
-graphics card is not supported. See [DESIGN.md](DESIGN.md).
+<p align="center">
+  <a href="#use-it">Use it</a> ·
+  <a href="DESIGN.md">How it works</a> ·
+  <a href="#build-it">Build it</a>
+</p>
+
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-blue.svg" alt="License"></a></p>
+
+Kairos is frame generation for Labyrinth OS. It looks at two frames of a game, works out what moved, and draws the ones in between. It
+works for native Vulkan games and for Proton games. **It is our own and needs no other app.**
+
+> **An early preview.** It has run in a handful of games so far.
+
+## What it brings
+
+| Measured on 2026-11-05 | The game draws | You see |
+| --- | --- | --- |
+| Stray (Unreal Engine 4, Proton) | 60 a second | 120 a second |
+| vkcube, a test program | 90 a second | 180 a second |
+
+It costs about 0.6 ms of the graphics card for each frame of the game at 1080p. Dead Space 2 (at 3440x1440) and Fallout 4 ran smoothly
+with it on a real screen.
+
+## Use it
+
+1. Install it from Agora on Labyrinth OS: Frame generation, preview.
+2. Put `kairos %command%` into the game's launch options in Steam, once.
+3. Choose Off, 2x, 3x, or 4x for the game in Settings > Games.
+
+## Good to know
+
+- One frame of delay comes with it: the frames in between need the next one first.
+- A second graphics card is meant to do the work one day, but that is not supported yet.
+
+## Build it
 
 ```sh
 cargo build --release
@@ -19,11 +44,17 @@ scripts/dev-layers.sh        # both layers and manifests pointing at the builds,
 VK_ADD_IMPLICIT_LAYER_PATH=$PWD/target/layers ENABLE_KAIROS=1 KAIROS_LOG=1 vkcube
 ```
 
-## Version
+## More
 
-`VERSION` is Kairos's own version (1.0.0 since 2026-11-11, its first numbered release); its package is `kairos-git` `VERSION-<build number>`. How the numbers work and how to make a release: [Labyrinth_OS docs/VERSIONING.md](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md).
+| | |
+| --- | --- |
+| The method, the measurements, the milestones | [Design](DESIGN.md) |
+| For other programs | [Contracts](docs/CONTRACTS.md) |
+| The version, 1.0.0 since 2026-11-11 | `VERSION`; the package is `kairos-git` `VERSION-<build number>` ([how the numbers work](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md)) |
+| The name | Kairos is the Greek god of the right moment: the added frames are the moments between the game's own. Until 2026-11-07 it was called labyrinth-framegen |
 
-## Artifex Ecosystem
+<details>
+<summary><b>The Artifex Ecosystem</b></summary>
 
 | Repository | What it is |
 | --- | --- |
@@ -38,3 +69,5 @@ VK_ADD_IMPLICIT_LAYER_PATH=$PWD/target/layers ENABLE_KAIROS=1 KAIROS_LOG=1 vkcub
 | [Argus_Firmware](https://github.com/Artifex-Technologies/Argus_Firmware) | Flipper Zero firmware fork |
 | [Daedalus_CAD](https://github.com/Artifex-Technologies/Daedalus_CAD) | 3D modelling and CAD (SketchUp-style) |
 | [Icarus](https://github.com/Artifex-Technologies/Icarus) | vehicle diagnostics and tuning |
+
+</details>
