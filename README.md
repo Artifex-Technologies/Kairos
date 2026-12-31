@@ -50,7 +50,7 @@ VK_ADD_IMPLICIT_LAYER_PATH=$PWD/target/layers ENABLE_KAIROS=1 KAIROS_LOG=1 vkcub
 | --- | --- |
 | The method, the measurements, the milestones | [Design](DESIGN.md) |
 | For other programs | [Contracts](docs/CONTRACTS.md) |
-| The version, 1.0.0 since 2026-11-11 | `VERSION`; the package is `kairos-git` `VERSION-<build number>` ([how the numbers work](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md)) |
+| The version | `VERSION`; the package is `kairos-git` `VERSION-<build number>` ([how the numbers work](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md)) |
 | The name | Kairos is the Greek god of the right moment: the added frames are the moments between the game's own. Until 2026-11-07 it was called labyrinth-framegen |
 
 <details>
